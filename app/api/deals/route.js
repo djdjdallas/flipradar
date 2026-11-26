@@ -110,7 +110,7 @@ function calculateEstimatedProfit(askingPrice, ebayLow, ebayHigh) {
 
 export async function GET(request) {
   try {
-    // Support both session and API key auth
+    // Session auth
     const auth = await authenticateRequest(request)
     if (auth.error) {
       return NextResponse.json({ error: auth.error }, { status: auth.status })
@@ -161,7 +161,7 @@ export async function GET(request) {
 
 export async function POST(request) {
   try {
-    // Support both session and API key auth
+    // Session auth
     const auth = await authenticateRequest(request)
     if (auth.error) {
       return NextResponse.json({ error: auth.error }, { status: auth.status })
@@ -338,7 +338,7 @@ export async function POST(request) {
 
 export async function PATCH(request) {
   try {
-    // Support both session and API key auth
+    // Session auth
     const auth = await authenticateRequest(request)
     if (auth.error) {
       return NextResponse.json({ error: auth.error }, { status: auth.status })
@@ -406,7 +406,7 @@ export async function PATCH(request) {
 
 export async function DELETE(request) {
   try {
-    // Support both session and API key auth
+    // Session auth
     const auth = await authenticateRequest(request)
     if (auth.error) {
       return NextResponse.json({ error: auth.error }, { status: auth.status })

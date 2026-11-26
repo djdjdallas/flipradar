@@ -4,17 +4,13 @@ import { useState, useEffect } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import posthog from 'posthog-js'
 import { UsageBar } from '@/components/UsageBar'
-import { User, CreditCard, Download, Trash2, Loader2, ExternalLink, Key, Copy, RefreshCw, Bell } from 'lucide-react'
+import { User, CreditCard, Download, Trash2, Loader2, ExternalLink, Bell } from 'lucide-react'
 
 export default function SettingsPage() {
   const [profile, setProfile] = useState(null)
   const [usage, setUsage] = useState(null)
   const [loading, setLoading] = useState(true)
   const [billingLoading, setBillingLoading] = useState(false)
-  const [apiKey, setApiKey] = useState({ hasKey: false, maskedKey: null })
-  const [fullApiKey, setFullApiKey] = useState(null)
-  const [keyLoading, setKeyLoading] = useState(false)
-  const [keyCopied, setKeyCopied] = useState(false)
   const [emailAlertsEnabled, setEmailAlertsEnabled] = useState(true)
   const [emailToggleLoading, setEmailToggleLoading] = useState(false)
 
@@ -23,7 +19,6 @@ export default function SettingsPage() {
   useEffect(() => {
     fetchProfile()
     fetchUsage()
-    fetchApiKeyStatus()
   }, [])
 
   const fetchProfile = async () => {
@@ -55,97 +50,6 @@ export default function SettingsPage() {
     }
   }
 
-  const fetchApiKeyStatus = async () => {
-    try {
-      const response = await fetch('/api/api-key')
-      if (response.ok) {
-        const data = await response.json()
-        setApiKey(data)
-      }
-    } catch (error) {
-      console.error('Failed to fetch API key status:', error)
-    }
-  }
-
-  const handleGenerateApiKey = async () => {
-    const confirmed = apiKey.hasKey
-      ? confirm('This will replace your existing API key. The extension will need to be reconfigured. Continue?')
-      : true
-
-    if (!confirmed) return
-
-    setKeyLoading(true)
-    setFullApiKey(null)
-
-    try {
-      const response = await fetch('/api/api-key', { method: 'POST' })
-      const data = await response.json()
-
-      if (data.apiKey) {
-        // Track API key generated event
-        posthog.capture('api_key_generated', {
-          is_regeneration: apiKey.hasKey
-        })
-
-        setFullApiKey(data.apiKey)
-        setApiKey({
-          hasKey: true,
-          maskedKey: data.apiKey.substring(0, 7) + '...' + data.apiKey.slice(-4)
-        })
-        // Auto-hide full key after 60 seconds
-        setTimeout(() => setFullApiKey(null), 60000)
-      } else {
-        alert('Failed to generate API key')
-      }
-    } catch (error) {
-      console.error('Failed to generate API key:', error)
-      alert('Failed to generate API key')
-    } finally {
-      setKeyLoading(false)
-    }
-  }
-
-  const handleRevokeApiKey = async () => {
-    if (!confirm('Are you sure? The extension will stop working until you generate a new key.')) {
-      return
-    }
-
-    setKeyLoading(true)
-
-    try {
-      const response = await fetch('/api/api-key', { method: 'DELETE' })
-      if (response.ok) {
-        setApiKey({ hasKey: false, maskedKey: null })
-        setFullApiKey(null)
-      } else {
-        alert('Failed to revoke API key')
-      }
-    } catch (error) {
-      console.error('Failed to revoke API key:', error)
-      alert('Failed to revoke API key')
-    } finally {
-      setKeyLoading(false)
-    }
-  }
-
-  const copyToClipboard = async (text) => {
-    try {
-      await navigator.clipboard.writeText(text)
-      setKeyCopied(true)
-      setTimeout(() => setKeyCopied(false), 2000)
-    } catch (error) {
-      console.error('Failed to copy:', error)
-      // Fallback for older browsers
-      const textArea = document.createElement('textarea')
-      textArea.value = text
-      document.body.appendChild(textArea)
-      textArea.select()
-      document.execCommand('copy')
-      document.body.removeChild(textArea)
-      setKeyCopied(true)
-      setTimeout(() => setKeyCopied(false), 2000)
-    }
-  }
 
   const handleToggleEmailAlerts = async () => {
     setEmailToggleLoading(true)
@@ -378,87 +282,6 @@ export default function SettingsPage() {
           </div>
         </div>
       )}
-
-      {/* Extension API Key */}
-      <div className="border-2 border-[#09090B] hard-shadow-sm bg-white">
-        <div className="p-4 border-b-2 border-[#09090B]">
-          <h2 className="heading-font text-lg flex items-center gap-2">
-            <Key className="h-5 w-5" />
-            Extension API Key
-          </h2>
-          <p className="text-[#09090B]/50 text-sm mt-1">
-            Use this key to connect the FlipChecker Chrome extension to your account
-          </p>
-        </div>
-        <div className="p-4 space-y-4">
-          {fullApiKey ? (
-            // Show full key after generation
-            <div className="space-y-3">
-              <div className="flex items-center gap-2">
-                <code className="flex-1 p-3 bg-[#D2E823]/20 border-2 border-[#D2E823] text-sm font-mono break-all">
-                  {fullApiKey}
-                </code>
-                <button
-                  className="px-3 py-2 border-2 border-[#09090B] bg-white hard-shadow-sm btn-brutal font-bold flex items-center shrink-0"
-                  onClick={() => copyToClipboard(fullApiKey)}
-                >
-                  <Copy className="h-4 w-4 mr-1" />
-                  {keyCopied ? 'Copied!' : 'Copy'}
-                </button>
-              </div>
-              <p className="text-sm text-amber-600 font-bold">
-                Copy this key now - it will only be shown once!
-              </p>
-            </div>
-          ) : apiKey.hasKey ? (
-            // Show masked key
-            <div className="flex items-center gap-2">
-              <code className="flex-1 p-3 bg-[#F8F4E8] border-2 border-[#09090B] text-sm font-mono">
-                {apiKey.maskedKey}
-              </code>
-              <button
-                className="px-3 py-2 border-2 border-[#09090B] bg-white hard-shadow-sm btn-brutal flex items-center"
-                onClick={handleGenerateApiKey}
-                disabled={keyLoading}
-              >
-                <RefreshCw className={`h-4 w-4 ${keyLoading ? 'animate-spin' : ''}`} />
-              </button>
-            </div>
-          ) : (
-            // No key yet
-            <p className="text-sm text-[#09090B]/50">No API key generated yet</p>
-          )}
-
-          <div className="flex gap-2">
-            <button
-              className="px-4 py-2 bg-[#09090B] text-[#D2E823] border-2 border-[#09090B] hard-shadow-sm btn-brutal font-bold flex items-center"
-              onClick={handleGenerateApiKey}
-              disabled={keyLoading}
-            >
-              {keyLoading ? (
-                <Loader2 className="h-4 w-4 animate-spin mr-2" />
-              ) : (
-                <Key className="h-4 w-4 mr-2" />
-              )}
-              {apiKey.hasKey ? 'Regenerate Key' : 'Generate Key'}
-            </button>
-
-            {apiKey.hasKey && (
-              <button
-                className="px-4 py-2 border-2 border-red-500 text-red-600 bg-white hover:bg-red-50 font-bold btn-brutal"
-                onClick={handleRevokeApiKey}
-                disabled={keyLoading}
-              >
-                Revoke
-              </button>
-            )}
-          </div>
-
-          <p className="text-xs text-[#09090B]/50">
-            Add this key to your FlipChecker extension settings to sync deals to your account.
-          </p>
-        </div>
-      </div>
 
       {/* Email Alerts */}
       <div className="border-2 border-[#09090B] hard-shadow-sm bg-white">

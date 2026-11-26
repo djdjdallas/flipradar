@@ -9,7 +9,7 @@ const anthropic = new Anthropic({
 
 export async function POST(request) {
   try {
-    // 1. Authenticate via Bearer token (supports both JWT and API key)
+    // 1. Authenticate via Bearer token (Supabase JWT)
     const auth = await authenticateBearer(request)
     if (auth.error) {
       return NextResponse.json({ error: auth.error }, { status: auth.status })
