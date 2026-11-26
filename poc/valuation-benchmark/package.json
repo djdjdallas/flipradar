@@ -1,0 +1,10 @@
+{
+  "name": "flipchecker-valuation-benchmark",
+  "private": true,
+  "type": "module",
+  "description": "Standalone valuation-provider benchmark (audit §8). Imports nothing from the app.",
+  "scripts": {
+    "selftest": "node run.js --selftest",
+    "bench": "node run.js"
+  }
+}
