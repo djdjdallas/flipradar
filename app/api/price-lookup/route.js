@@ -1,12 +1,12 @@
 import { createClient, createServiceClient } from '@/lib/supabase/server'
 import { authenticateRequest } from '@/lib/auth'
 import { NextResponse } from 'next/server'
-import { fetchEbayActiveListings, fetchEbaySoldListings, generateEbaySearchUrl } from '@/lib/ebay'
+import { fetchEbayActiveListings, fetchEbaySoldListings, fetchEbayViaApify, generateEbaySearchUrl } from '@/lib/ebay'
 import { getPostHogClient } from '@/lib/posthog-server'
 
 export async function POST(request) {
   try {
-    // Support both session and API key auth
+    // Session auth
     const auth = await authenticateRequest(request)
     if (auth.error) {
       return NextResponse.json({ error: auth.error }, { status: auth.status })
@@ -95,6 +95,19 @@ export async function POST(request) {
           priceData = await fetchEbayActiveListings(cleanQuery, category)
           priceData = applySellingDiscount(priceData, 0.20)
           priceData.source = 'estimate'
+      }
+
+      // Fallback to Apify (sold listings) — Pro only. Pro is the tier sold for sold-price data,
+      // and its Finding API source is retired. Restricting it keeps free users from spending
+      // paid Apify runs and keeps sold prices out of the active-listing cache entries.
+      if (
+        dataSource === 'ebay_sold' &&
+        priceData.sample_count === 0 &&
+        process.env.APIFY_API_TOKEN &&
+        process.env.APIFY_API_TOKEN !== 'your_apify_token'
+      ) {
+        console.log('[FlipChecker API] eBay returned no results, trying Apify fallback for:', cleanQuery)
+        priceData = await fetchEbayViaApify(cleanQuery, category)
       }
 
       // Cache the result
