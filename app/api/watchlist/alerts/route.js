@@ -77,6 +77,22 @@ export async function POST(request) {
 
     const serviceClient = await createServiceClient()
 
+    // Verify the filter belongs to the caller before any service-role write
+    const { data: ownedFilter, error: filterError } = await serviceClient
+      .from('watchlist_filters')
+      .select('id')
+      .eq('id', filter_id)
+      .eq('user_id', user.id)
+      .maybeSingle()
+
+    if (filterError) {
+      console.error('[FlipChecker API] Watchlist filter ownership check error:', filterError)
+      return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
+    }
+    if (!ownedFilter) {
+      return NextResponse.json({ error: 'Filter not found' }, { status: 404 })
+    }
+
     // Dedup: skip if alert already exists for this user + listing
     if (fb_listing_id) {
       const { data: existing } = await serviceClient

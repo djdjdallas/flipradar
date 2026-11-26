@@ -21,6 +21,22 @@ export async function POST(request) {
 
     const serviceClient = await createServiceClient()
 
+    // Verify the alert belongs to the caller before any service-role write
+    const { data: alert, error: alertError } = await serviceClient
+      .from('alerts')
+      .select('id')
+      .eq('id', alert_id)
+      .eq('user_id', user.id)
+      .maybeSingle()
+
+    if (alertError) {
+      console.error('[FlipChecker API] Alert ownership check error:', alertError)
+      return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
+    }
+    if (!alert) {
+      return NextResponse.json({ error: 'Alert not found' }, { status: 404 })
+    }
+
     // Insert match
     const { data: match, error } = await serviceClient
       .from('alert_matches')
@@ -39,14 +55,14 @@ export async function POST(request) {
       return NextResponse.json({ error: error.message }, { status: 500 })
     }
 
-    // Increment times_triggered on the alert
-    await serviceClient.rpc('increment_alert_triggers', { p_alert_id: alert_id }).catch(() => {
-      // If RPC doesn't exist, do a manual update
-      return serviceClient
-        .from('alerts')
-        .update({ times_triggered: serviceClient.raw('times_triggered + 1') })
-        .eq('id', alert_id)
+    // Increment times_triggered on the alert (RPC defined in 007_security_hardening.sql)
+    const { error: triggerError } = await serviceClient.rpc('increment_alert_triggers', {
+      p_alert_id: alert_id,
+      p_user_id: user.id
     })
+    if (triggerError) {
+      console.error('[FlipChecker API] increment_alert_triggers error:', triggerError)
+    }
 
     return NextResponse.json({ match })
   } catch (error) {
