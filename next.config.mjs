@@ -11,6 +11,19 @@ const nextConfig = {
       },
     ];
   },
+  async headers() {
+    return [
+      {
+        // Extension sign-in pages can have session tokens in the URL.
+        // Never send that URL as a Referer, and never cache the page.
+        source: '/auth/extension/:path*',
+        headers: [
+          { key: 'Referrer-Policy', value: 'no-referrer' },
+          { key: 'Cache-Control', value: 'no-store' },
+        ],
+      },
+    ];
+  },
   async rewrites() {
     return [
       {

@@ -5,8 +5,14 @@ import { CheckCircle } from 'lucide-react'
 
 export default function ExtensionCallbackPage() {
   useEffect(() => {
-    // This page exists for the extension to capture the URL params
-    // The extension's background.js listens for this URL pattern
+    // This page exists for the extension to capture the tokens in the URL.
+    // The extension's service worker reads them from the navigation event,
+    // which fires before this code runs, so they can be removed immediately.
+    // That keeps them out of browser history, bookmarks, screenshots and
+    // anything else that reads location.href later.
+    if (window.location.search || window.location.hash) {
+      window.history.replaceState(null, '', window.location.pathname)
+    }
 
     // Auto-close after a delay if the extension captured the data
     const timer = setTimeout(() => {
