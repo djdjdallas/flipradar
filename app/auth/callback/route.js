@@ -34,17 +34,12 @@ export async function GET(request) {
         }
       })
 
-      // If this is an extension auth flow, redirect to extension callback
+      // Extension auth flow: go back to /auth/extension, which now has the
+      // session cookie and hands the session to the extension from the browser.
+      // Tokens are deliberately NOT put in this server redirect: a Location
+      // header with tokens is written to server and CDN logs.
       if (isExtension) {
-        const extensionCallbackUrl = new URL('/auth/extension/callback', origin)
-        extensionCallbackUrl.searchParams.set('token', data.session.access_token)
-        extensionCallbackUrl.searchParams.set('refresh_token', data.session.refresh_token)
-        extensionCallbackUrl.searchParams.set('user', JSON.stringify({
-          id: data.user.id,
-          email: data.user.email,
-          name: data.user.user_metadata?.full_name || data.user.email
-        }))
-        return NextResponse.redirect(extensionCallbackUrl)
+        return NextResponse.redirect(new URL('/auth/extension', origin))
       }
 
       // Normal web flow - redirect to dashboard or specified page

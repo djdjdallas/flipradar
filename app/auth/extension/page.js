@@ -5,6 +5,32 @@ import { createClient } from '@/lib/supabase/client'
 import { AuthForm } from '@/components/AuthForm'
 import { Loader2, CheckCircle } from 'lucide-react'
 
+/**
+ * Send the session to the extension by navigating to the callback page.
+ *
+ * The values go in the URL FRAGMENT (#...). Browsers never send the fragment to
+ * a server, so they stay out of request logs and Referer headers. The extension
+ * reads them from the tab URL and the callback page clears them on load.
+ *
+ * Interim design. The planned replacement is a PKCE authorization-code flow.
+ */
+function handOffToExtension(session) {
+  const params = new URLSearchParams({
+    token: session.access_token,
+    refresh_token: session.refresh_token,
+    user: JSON.stringify({
+      id: session.user.id,
+      email: session.user.email,
+      name: session.user.user_metadata?.full_name || session.user.email
+    })
+  })
+
+  const callbackUrl = new URL('/auth/extension/callback', window.location.origin)
+  callbackUrl.hash = params.toString()
+  // replace(): do not leave this page reachable via Back
+  window.location.replace(callbackUrl.toString())
+}
+
 export default function ExtensionAuthPage() {
   const [status, setStatus] = useState('checking') // checking, needs_auth, authenticated, redirecting
   const [user, setUser] = useState(null)
@@ -24,15 +50,7 @@ export default function ExtensionAuthPage() {
       // Redirect to callback with token for extension to capture
       setTimeout(() => {
         setStatus('redirecting')
-        const callbackUrl = new URL('/auth/extension/callback', window.location.origin)
-        callbackUrl.searchParams.set('token', session.access_token)
-        callbackUrl.searchParams.set('refresh_token', session.refresh_token)
-        callbackUrl.searchParams.set('user', JSON.stringify({
-          id: session.user.id,
-          email: session.user.email,
-          name: session.user.user_metadata?.full_name || session.user.email
-        }))
-        window.location.href = callbackUrl.toString()
+        handOffToExtension(session)
       }, 1500)
     } else {
       setStatus('needs_auth')
@@ -48,15 +66,7 @@ export default function ExtensionAuthPage() {
 
         setTimeout(() => {
           setStatus('redirecting')
-          const callbackUrl = new URL('/auth/extension/callback', window.location.origin)
-          callbackUrl.searchParams.set('token', session.access_token)
-          callbackUrl.searchParams.set('refresh_token', session.refresh_token)
-          callbackUrl.searchParams.set('user', JSON.stringify({
-            id: session.user.id,
-            email: session.user.email,
-            name: session.user.user_metadata?.full_name || session.user.email
-          }))
-          window.location.href = callbackUrl.toString()
+          handOffToExtension(session)
         }, 1500)
       }
     })
