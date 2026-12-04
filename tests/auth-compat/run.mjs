@@ -86,6 +86,12 @@ try {
   for (const m of ['005_features.sql', '007_security_hardening.sql', '008_remove_api_keys.sql']) {
     db(fs.readFileSync(path.join(ROOT, 'supabase/migrations', m), 'utf8'));
   }
+  // 009 is a proposed, not-yet-applied migration. Default: test with it.
+  // WITHOUT_009=1 tests the route's own (best-effort) behaviour against the
+  // schema as it is today.
+  const WITH_009 = process.env.WITHOUT_009 !== '1';
+  if (WITH_009) db(fs.readFileSync(path.join(ROOT, 'supabase/migrations/009_deal_limit_guard.sql'), 'utf8'));
+  console.log(`Schema: migrations 005, 007, 008${WITH_009 ? ', 009 (proposed)' : ' (009 NOT applied)'}\n`);
 
   // ── Seed ───────────────────────────────────────────────────────────────
   const U = {
@@ -93,7 +99,9 @@ try {
     B: { id: crypto.randomUUID(), email: 'b@test.local', tier: 'free' },
     P: { id: crypto.randomUUID(), email: 'pro@test.local', tier: 'pro' },
     L: { id: crypto.randomUUID(), email: 'limit@test.local', tier: 'free', lookups: 10 },   // at daily lookup limit
-    D: { id: crypto.randomUUID(), email: 'deals@test.local', tier: 'free', deals: 25 }      // at saved-deal limit
+    D: { id: crypto.randomUUID(), email: 'deals@test.local', tier: 'free', deals: 25 },     // at saved-deal limit (25 real rows)
+    C: { id: crypto.randomUUID(), email: 'race@test.local', tier: 'free', deals: 24 },      // one below the limit
+    X: { id: crypto.randomUUID(), email: 'drift@test.local', tier: 'free', deals: 0 }       // 25 real rows, counter reset to 0
   };
   db(Object.values(U).map(u =>
     `INSERT INTO profiles (id, email, tier, lookups_used_today, deals_saved_count) VALUES ('${u.id}', '${u.email}', '${u.tier}', ${u.lookups || 0}, ${u.deals || 0});`).join('\n'));
@@ -104,6 +112,10 @@ try {
     ids[`filter${k}`] = db(`INSERT INTO watchlist_filters (user_id, keywords, max_buy_price, min_profit) VALUES ('${U[k].id}', 'kw ${k}', 100, 10) RETURNING id;`);
   }
   db(`UPDATE profiles SET deals_saved_count = 1 WHERE id IN ('${U.A.id}', '${U.B.id}', '${U.P.id}');`);
+  // Real rows for the limit tests (inserted as superuser; the 009 trigger allows up to the limit)
+  const seedDeals = (u, n) => db(`INSERT INTO deals (user_id, source_url, user_title, fb_listing_id)
+    SELECT '${u.id}', 'https://example.test/seed/' || g, 'Seed ' || g, 'seed-' || g FROM generate_series(1, ${n}) g;`);
+  seedDeals(U.D, 25); seedDeals(U.C, 24); seedDeals(U.X, 25);
   // Cached prices so /api/price-lookup never calls eBay
   db(['estimate', 'ebay_sold'].map(src =>
     `INSERT INTO price_cache (search_query, source, sample_count, price_low, price_high, price_avg, price_median, raw_data, expires_at)
@@ -272,13 +284,10 @@ try {
     check(`${how}: PATCH cannot reassign own deal to another user`,
       db(`SELECT user_id FROM deals WHERE id='${ids.dealA}'`) === U.A.id, `status ${r.status}`);
     const countBefore = db(`SELECT deals_saved_count FROM profiles WHERE id='${U.A.id}'`);
-    await call('DELETE', `/api/deals?id=${ids.dealB}`, creds);
-    check(`${how}: DELETE another user's deal leaves it in place`, db(`SELECT count(*) FROM deals WHERE id='${ids.dealB}'`) === '1');
-    const countAfter = db(`SELECT deals_saved_count FROM profiles WHERE id='${U.A.id}'`);
-    if (countAfter !== countBefore) {
-      note('DELETE /api/deals decrements the caller\'s deals_saved_count even when no row was deleted',
-        `caller count ${countBefore} -> ${countAfter} after deleting an id they do not own (pre-existing, not part of this fix)`);
-    }
+    r = await call('DELETE', `/api/deals?id=${ids.dealB}`, creds);
+    check(`${how}: DELETE another user's deal -> 404 and the row stays`, r.status === 404 && db(`SELECT count(*) FROM deals WHERE id='${ids.dealB}'`) === '1', `status ${r.status}`);
+    check(`${how}: a failed DELETE does not change the caller's saved-deal counter`,
+      db(`SELECT deals_saved_count FROM profiles WHERE id='${U.A.id}'`) === countBefore);
     r = await call('POST', '/api/alerts/match', { ...creds, body: { alert_id: ids.alertB, listing_title: 'x' } });
     check(`${how}: alert match against another user's alert -> 404, nothing written`,
       r.status === 404 && db(`SELECT count(*) FROM alert_matches WHERE alert_id='${ids.alertB}'`) === '0', `status ${r.status}`);
@@ -322,7 +331,7 @@ try {
       r.status === 429 && db(`SELECT lookups_used_today FROM profiles WHERE id='${U.L.id}'`) === '10', `status ${r.status}`);
     r = await call('POST', '/api/deals', { ...mk('D'), body: { url: 'https://example.test/over', title: 'Over limit', price: 5, itemId: `over-${how}` } });
     check(`${how}: free user at 25 saved deals -> 403 "Deal limit reached", nothing saved`,
-      r.status === 403 && r.body.error === 'Deal limit reached' && db(`SELECT count(*) FROM deals WHERE user_id='${U.D.id}'`) === '0', `status ${r.status}`);
+      r.status === 403 && r.body.error === 'Deal limit reached' && db(`SELECT count(*) FROM deals WHERE user_id='${U.D.id}'`) === '25', `status ${r.status}`);
     r = await call('GET', '/api/price-history?query=test%20widget', mk('A'));
     check(`${how}: free user price history -> 403`, r.status === 403);
     r = await call('GET', '/api/price-history?query=test%20widget', mk('P'));
@@ -336,6 +345,93 @@ try {
   }
   r = await call('POST', '/api/deals', { bearer: B(token.P), body: { url: 'https://example.test/pro', title: 'Pro deal', price: 5, itemId: 'pro-1' } });
   check('Pro user can save deals (unlimited tier)', r.status === 200 && r.body.deal.user_id === U.P.id, `status ${r.status}`);
+
+  // ═══ 5b. Deal integrity ═════════════════════════════════════════════════
+  section = 'deal integrity';
+  const rows = (u) => Number(db(`SELECT count(*) FROM deals WHERE user_id='${u.id}'`));
+  const counter = (u) => Number(db(`SELECT deals_saved_count FROM profiles WHERE id='${u.id}'`));
+  const dealBody = (itemId) => ({ url: `https://example.test/i/${itemId}`, title: `Item ${itemId}`, price: 10, itemId });
+
+  // -- Counter cannot be manipulated through DELETE
+  const base = rows(U.A);
+  r = await call('POST', '/api/deals', { bearer: B(token.A), body: dealBody('del-1') });
+  const delId = r.body?.deal?.id;
+  check('create: counter equals real row count', rows(U.A) === base + 1 && counter(U.A) === base + 1, `rows ${rows(U.A)} counter ${counter(U.A)}`);
+  r = await call('DELETE', `/api/deals?id=${delId}`, { bearer: B(token.A) });
+  check('delete own deal -> 200, counter equals real row count', r.status === 200 && rows(U.A) === base && counter(U.A) === base, `status ${r.status} rows ${rows(U.A)} counter ${counter(U.A)}`);
+  r = await call('DELETE', `/api/deals?id=${delId}`, { bearer: B(token.A) });
+  check('delete the same deal again -> 404, counter unchanged', r.status === 404 && counter(U.A) === base, `status ${r.status} counter ${counter(U.A)}`);
+  const bogus = await Promise.all(Array.from({ length: 8 }, () => call('DELETE', `/api/deals?id=${crypto.randomUUID()}`, { bearer: B(token.A) })));
+  check('8 parallel deletes of unknown ids -> all 404, counter unchanged',
+    bogus.every(x => x.status === 404) && counter(U.A) === base, `counter ${counter(U.A)} expected ${base}`);
+
+  // -- A stale counter does not grant extra saves (limit uses real rows)
+  r = await call('POST', '/api/deals', { bearer: B(token.X), body: dealBody('drift-1') });
+  check('user with 25 real deals but counter 0 -> still 403', r.status === 403 && rows(U.X) === 25, `status ${r.status} rows ${rows(U.X)}`);
+
+  // -- Updates at the limit
+  r = await call('POST', '/api/deals', { bearer: B(token.D), body: { ...dealBody('seed-3'), title: 'Renamed at limit' } });
+  check('at the limit: re-saving an existing listing updates it (200, no new row)',
+    r.status === 200 && r.body.isUpdate === true && rows(U.D) === 25 && db(`SELECT user_title FROM deals WHERE user_id='${U.D.id}' AND fb_listing_id='seed-3'`) === 'Renamed at limit',
+    `status ${r.status} rows ${rows(U.D)}`);
+  const dId = db(`SELECT id FROM deals WHERE user_id='${U.D.id}' AND fb_listing_id='seed-4'`);
+  r = await call('PATCH', '/api/deals', { bearer: B(token.D), body: { id: dId, status: 'contacted' } });
+  check('at the limit: PATCH of an existing deal works', r.status === 200 && r.body.deal.status === 'contacted', `status ${r.status}`);
+  r = await call('DELETE', `/api/deals?id=${dId}`, { bearer: B(token.D) });
+  r = await call('POST', '/api/deals', { bearer: B(token.D), body: dealBody('after-delete') });
+  check('at the limit: after deleting one, exactly one new deal can be saved', r.status === 200 && rows(U.D) === 25 && counter(U.D) === 25, `status ${r.status} rows ${rows(U.D)}`);
+  r = await call('POST', '/api/deals', { bearer: B(token.D), body: dealBody('one-too-many') });
+  check('at the limit: the next new deal is refused again', r.status === 403 && rows(U.D) === 25, `status ${r.status} rows ${rows(U.D)}`);
+
+  // -- Concurrent creation at limit - 1
+  const burst = await Promise.all(Array.from({ length: 10 }, (_, i) =>
+    call('POST', '/api/deals', { bearer: B(token.C), body: dealBody(`burst-${i}`) })));
+  const okCount = burst.filter(x => x.status === 200).length;
+  const summary = `200s=${okCount} 403s=${burst.filter(x => x.status === 403).length} other=${burst.filter(x => ![200, 403].includes(x.status)).map(x => x.status)} rows=${rows(U.C)} counter=${counter(U.C)}`;
+  if (WITH_009) {
+    check('10 parallel creates at 24/25 -> exactly one succeeds, 25 rows, counter 25',
+      okCount === 1 && rows(U.C) === 25 && counter(U.C) === 25 && burst.every(x => [200, 403].includes(x.status)), summary);
+  } else {
+    // Without the database guard the route can only bound this, not make it exact
+    note('10 parallel creates at 24/25 WITHOUT migration 009 (route-only, best effort)', summary);
+    check('without 009: no server errors, and the counter still equals the real row count',
+      burst.every(x => [200, 403].includes(x.status)) && counter(U.C) === rows(U.C), summary);
+  }
+
+  // -- Concurrent saves of the same listing
+  const pBase = rows(U.P);
+  const dup = await Promise.all(Array.from({ length: 6 }, () => call('POST', '/api/deals', { bearer: B(token.P), body: dealBody('same-listing') })));
+  const dupRows = Number(db(`SELECT count(*) FROM deals WHERE user_id='${U.P.id}' AND fb_listing_id='same-listing'`));
+  if (WITH_009) {
+    check('6 parallel saves of the same listing -> all 200, exactly one row',
+      dup.every(x => x.status === 200) && dupRows === 1 && rows(U.P) === pBase + 1 && counter(U.P) === rows(U.P), `statuses ${dup.map(x => x.status)} rows ${dupRows}`);
+  } else {
+    note('6 parallel saves of the same listing WITHOUT migration 009 (no unique index)', `statuses ${dup.map(x => x.status)} rows for that listing: ${dupRows}`);
+  }
+
+  // -- PATCH only changes allowlisted fields
+  const snap = () => db(`SELECT user_id || '|' || coalesce(listing_title,'') || '|' || coalesce(estimated_profit_low::text,'') || '|' || coalesce(actual_profit::text,'') || '|' || source_url || '|' || (created_at > now() - interval '1 day') FROM deals WHERE id='${ids.dealA}'`);
+  const before = snap();
+  r = await call('PATCH', '/api/deals', { bearer: B(token.A), body: {
+    id: ids.dealA, status: 'contacted',
+    user_id: U.B.id, listing_title: 'overwritten', estimated_profit_low: 99999, actual_profit: 5000,
+    source_url: 'https://evil.example/', created_at: '2000-01-01T00:00:00Z', fb_listing_id: 'seed-1'
+  } });
+  check('PATCH with extra fields -> 200, status changed, every non-allowlisted field ignored',
+    r.status === 200 && r.body.deal.status === 'contacted' && snap() === before, `status ${r.status}\n           before ${before}\n           after  ${snap()}`);
+  r = await call('PATCH', '/api/deals', { bearer: B(token.A), body: { id: ids.dealA, user_id: U.B.id, actual_profit: 1 } });
+  check('PATCH with only non-allowlisted fields -> 400', r.status === 400, `status ${r.status}`);
+  r = await call('PATCH', '/api/deals', { bearer: B(token.A), body: { id: ids.dealA, status: 'hacked' } });
+  check('PATCH with an invalid status -> 400', r.status === 400, `status ${r.status}`);
+  r = await call('PATCH', '/api/deals', { bearer: B(token.A), body: { id: ids.dealA, sold_price: -5 } });
+  check('PATCH with a negative price -> 400', r.status === 400, `status ${r.status}`);
+  r = await call('PATCH', '/api/deals', { cookie: cookieFor(U.A), body: { id: ids.dealA, status: 'purchased', purchase_price: '', sold_price: '', notes: 'n' } });
+  check('PATCH from the dashboard form with empty price inputs -> 200, prices null', r.status === 200 && r.body.deal.purchase_price === null && r.body.deal.notes === 'n', `status ${r.status} ${JSON.stringify(r.body).slice(0, 120)}`);
+  r = await call('PATCH', '/api/deals', { cookie: cookieFor(U.A), body: { id: ids.dealA, status: 'sold', purchase_price: '100', sold_price: '200', actual_profit: 9999 } });
+  check('marking sold: actual profit is computed by the server (200*0.84-100 = 68), client value ignored',
+    r.status === 200 && Number(r.body.deal.actual_profit) === 68, `status ${r.status} actual_profit ${r.body?.deal?.actual_profit}`);
+  r = await call('PATCH', '/api/deals', { bearer: B(token.A), body: { id: crypto.randomUUID(), status: 'sold' } });
+  check('PATCH of an unknown deal -> 404', r.status === 404, `status ${r.status}`);
 
   // ═══ 6. Migration 007 protections still hold for a user JWT ═════════════
   // These go straight to the data API with a normal user's token, bypassing

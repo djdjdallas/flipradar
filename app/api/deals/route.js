@@ -104,6 +104,77 @@ function calculateEstimatedProfit(askingPrice, ebayLow, ebayHigh) {
   return { low, high }
 }
 
+// Saved-deal limits per tier (-1 = unlimited). Mirrors get_tier_limits().
+const DEAL_LIMITS = { free: 25, flipper: 1000, pro: -1 }
+
+const DEAL_STATUSES = ['watching', 'contacted', 'purchased', 'sold', 'passed', 'expired']
+
+// The only fields a client may change through PATCH. Everything else on the
+// row (owner, listing data, eBay estimates, computed profit, timestamps) is
+// set by the server.
+const PATCHABLE_FIELDS = ['status', 'purchase_price', 'sold_price', 'notes']
+
+/**
+ * Count the deals a user actually has. The limit is enforced against this,
+ * not against the cached profiles.deals_saved_count, which can drift.
+ */
+async function countUserDeals(serviceClient, userId) {
+  const { count, error } = await serviceClient
+    .from('deals')
+    .select('id', { count: 'exact', head: true })
+    .eq('user_id', userId)
+
+  if (error) throw error
+  return count || 0
+}
+
+/**
+ * Set the cached counter to the real number of rows. Idempotent, so repeated
+ * or concurrent calls cannot push it up or down the way +1 / -1 could.
+ */
+async function syncDealCount(serviceClient, userId) {
+  const count = await countUserDeals(serviceClient, userId)
+  const { error } = await serviceClient
+    .from('profiles')
+    .update({ deals_saved_count: count })
+    .eq('id', userId)
+
+  if (error) console.error('[FlipChecker API] Deal count sync error:', error)
+  return count
+}
+
+/**
+ * Validate and pick the fields a PATCH may change.
+ * @returns {{ updates: object } | { error: string }}
+ */
+function sanitizeDealPatch(body) {
+  const updates = {}
+
+  for (const field of PATCHABLE_FIELDS) {
+    if (body[field] === undefined) continue
+    const value = body[field]
+
+    if (field === 'status') {
+      if (!DEAL_STATUSES.includes(value)) return { error: 'Invalid status' }
+      updates.status = value
+    } else if (field === 'notes') {
+      if (value !== null && typeof value !== 'string') return { error: 'Invalid notes' }
+      updates.notes = value === null ? null : value.slice(0, 5000)
+    } else {
+      // Prices: the dashboard sends '' for an empty input
+      if (value === null || value === '') {
+        updates[field] = null
+      } else {
+        const num = typeof value === 'number' ? value : Number(value)
+        if (!Number.isFinite(num) || num < 0 || num > 10000000) return { error: `Invalid ${field}` }
+        updates[field] = num
+      }
+    }
+  }
+
+  return { updates }
+}
+
 // ============================================================================
 // GET - List user's deals
 // ============================================================================
@@ -187,18 +258,6 @@ export async function POST(request) {
       }, { status: 400 })
     }
 
-    // Check deal limit based on tier
-    const limits = { free: 25, flipper: 1000, pro: -1 }
-    const limit = limits[profile?.tier] || 25
-
-    if (limit > 0 && (profile?.deals_saved_count || 0) >= limit) {
-      return NextResponse.json({
-        error: 'Deal limit reached',
-        limit,
-        tier: profile?.tier || 'free'
-      }, { status: 403 })
-    }
-
     // Calculate estimated profit
     const profit = calculateEstimatedProfit(
       normalized.user_asking_price,
@@ -234,55 +293,50 @@ export async function POST(request) {
       notes: normalized.notes
     }
 
-    let deal, error, isUpdate = false
+    const limit = DEAL_LIMITS[profile?.tier] ?? DEAL_LIMITS.free
+    const limitResponse = () => NextResponse.json({
+      error: 'Deal limit reached',
+      limit,
+      tier: profile?.tier || 'free'
+    }, { status: 403 })
 
-    // If fb_listing_id provided, use upsert to prevent duplicates
-    if (normalized.fb_listing_id) {
-      // Check if deal already exists for this user and fb_listing_id
-      const { data: existingDeal } = await serviceClient
+    // Find an existing deal for this listing (re-saving the same listing is an
+    // update and must keep working when the user is at their limit)
+    const findExisting = async () => {
+      if (!normalized.fb_listing_id) return null
+      const { data } = await serviceClient
         .from('deals')
-        .select('id, created_at')
+        .select('id')
         .eq('user_id', user.id)
         .eq('fb_listing_id', normalized.fb_listing_id)
-        .single()
+        .order('created_at', { ascending: true })
+        .limit(1)
+      return data?.[0] || null
+    }
 
-      if (existingDeal) {
-        // Update existing deal
-        isUpdate = true
-        const result = await serviceClient
-          .from('deals')
-          .update({
-            ...insertData,
-            updated_at: new Date().toISOString()
-          })
-          .eq('id', existingDeal.id)
-          .eq('user_id', user.id)
-          .select()
-          .single()
+    const updateExisting = (dealId) => serviceClient
+      .from('deals')
+      .update({ ...insertData, updated_at: new Date().toISOString() })
+      .eq('id', dealId)
+      .eq('user_id', user.id)
+      .select()
+      .single()
 
-        deal = result.data
-        error = result.error
-      } else {
-        // Insert new deal
-        const result = await serviceClient
-          .from('deals')
-          .insert(insertData)
-          .select()
-          .single()
+    let deal, error, isUpdate = false
 
-        deal = result.data
-        error = result.error
+    const existingDeal = await findExisting()
 
-        // Only increment count for new inserts
-        if (!error && deal) {
-          await serviceClient
-            .from('profiles')
-            .update({ deals_saved_count: (profile?.deals_saved_count || 0) + 1 })
-            .eq('id', user.id)
-        }
-      }
+    if (existingDeal) {
+      isUpdate = true
+      const result = await updateExisting(existingDeal.id)
+      deal = result.data
+      error = result.error
     } else {
-      // No fb_listing_id - standard insert
+      // New deal: enforce the limit against the real row count
+      if (limit > 0 && (await countUserDeals(serviceClient, user.id)) >= limit) {
+        return limitResponse()
+      }
+
       const result = await serviceClient
         .from('deals')
         .insert(insertData)
@@ -292,17 +346,50 @@ export async function POST(request) {
       deal = result.data
       error = result.error
 
-      if (!error && deal) {
-        await serviceClient
-          .from('profiles')
-          .update({ deals_saved_count: (profile?.deals_saved_count || 0) + 1 })
-          .eq('id', user.id)
+      if (error?.message?.includes('deal_limit_reached')) {
+        // Database-level limit guard (migration 009), which is race-free
+        return limitResponse()
+      }
+
+      if (error?.code === '23505' && normalized.fb_listing_id) {
+        // A concurrent request saved the same listing first: update that row
+        const raced = await findExisting()
+        if (raced) {
+          isUpdate = true
+          const retry = await updateExisting(raced.id)
+          deal = retry.data
+          error = retry.error
+        }
+      }
+
+      if (!error && deal && !isUpdate) {
+        const total = await syncDealCount(serviceClient, user.id)
+
+        // Parallel requests can each pass the check above before any of them
+        // inserts. If that pushed the user over the limit, remove this row when
+        // it is one of the newest "overflow" rows. (Best effort without a
+        // database lock; migration 009 makes it exact.)
+        if (limit > 0 && total > limit) {
+          const { data: newest } = await serviceClient
+            .from('deals')
+            .select('id')
+            .eq('user_id', user.id)
+            .order('created_at', { ascending: false })
+            .order('id', { ascending: false })
+            .limit(total - limit)
+
+          if ((newest || []).some(row => row.id === deal.id)) {
+            await serviceClient.from('deals').delete().eq('id', deal.id).eq('user_id', user.id)
+            await syncDealCount(serviceClient, user.id)
+            return limitResponse()
+          }
+        }
       }
     }
 
     if (error) {
       console.error('[FlipChecker API] Deal insert/upsert error:', error)
-      return NextResponse.json({ error: error.message }, { status: 500 })
+      return NextResponse.json({ error: 'Failed to save deal' }, { status: 500 })
     }
 
     // Track deal saved event (only for new deals, not updates)
@@ -347,24 +434,36 @@ export async function PATCH(request) {
     // `supabase` runs as the authenticated user (RLS applies)
     const { user, supabase } = auth
     const body = await request.json()
-    const { id, ...updates } = body
+    const id = body?.id
 
-    if (!id) {
+    if (!id || typeof id !== 'string') {
       return NextResponse.json({ error: 'Missing deal ID' }, { status: 400 })
     }
 
-    // Calculate actual profit if marking as sold
-    if (updates.status === 'sold' && updates.sold_price !== undefined) {
+    // Only allowlisted, validated fields are written. The request body is
+    // never passed to the database as-is.
+    const sanitized = sanitizeDealPatch(body)
+    if (sanitized.error) {
+      return NextResponse.json({ error: sanitized.error }, { status: 400 })
+    }
+    const updates = sanitized.updates
+
+    if (Object.keys(updates).length === 0) {
+      return NextResponse.json({ error: 'No updatable fields provided' }, { status: 400 })
+    }
+
+    // Calculate actual profit if marking as sold (always server-side)
+    if (updates.status === 'sold' && updates.sold_price != null) {
       // Get current deal to get purchase_price
       const { data: currentDeal } = await supabase
         .from('deals')
         .select('purchase_price, user_asking_price')
         .eq('id', id)
         .eq('user_id', user.id)
-        .single()
+        .maybeSingle()
 
-      const purchasePrice = updates.purchase_price || currentDeal?.purchase_price || currentDeal?.user_asking_price
-      if (purchasePrice && updates.sold_price) {
+      const purchasePrice = updates.purchase_price ?? currentDeal?.purchase_price ?? currentDeal?.user_asking_price
+      if (purchasePrice != null) {
         // Account for eBay fees (~13%) and PayPal (~3%)
         const netSoldPrice = updates.sold_price * 0.84
         updates.actual_profit = Math.round((netSoldPrice - purchasePrice) * 100) / 100
@@ -381,11 +480,11 @@ export async function PATCH(request) {
       .eq('id', id)
       .eq('user_id', user.id)
       .select()
-      .single()
+      .maybeSingle()
 
     if (error) {
       console.error('[FlipChecker API] Deal update error:', error)
-      return NextResponse.json({ error: error.message }, { status: 500 })
+      return NextResponse.json({ error: 'Failed to update deal' }, { status: 500 })
     }
 
     if (!deal) {
@@ -422,21 +521,27 @@ export async function DELETE(request) {
       return NextResponse.json({ error: 'Missing deal ID' }, { status: 400 })
     }
 
-    // Delete deal
-    const { error } = await supabase
+    // Delete deal and learn whether a row was actually removed
+    const { data: deleted, error } = await supabase
       .from('deals')
       .delete()
       .eq('id', id)
       .eq('user_id', user.id)
+      .select('id')
 
     if (error) {
       console.error('[FlipChecker API] Deal delete error:', error)
-      return NextResponse.json({ error: error.message }, { status: 500 })
+      return NextResponse.json({ error: 'Failed to delete deal' }, { status: 500 })
     }
 
-    // Decrement deals_saved_count
+    if (!deleted || deleted.length === 0) {
+      // Unknown id, someone else's deal, or already deleted: change nothing
+      return NextResponse.json({ error: 'Deal not found' }, { status: 404 })
+    }
+
+    // Recount instead of decrementing, so repeated deletes cannot lower the counter
     const serviceClient = await createServiceClient()
-    await serviceClient.rpc('decrement_deal_count', { p_user_id: user.id })
+    await syncDealCount(serviceClient, user.id)
 
     return NextResponse.json({ success: true })
 
