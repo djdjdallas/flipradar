@@ -1,5 +1,4 @@
 import { authenticateRequest } from '@/lib/auth'
-import { createClient } from '@/lib/supabase/server'
 import { NextResponse } from 'next/server'
 
 // GET /api/alerts — return user's active alerts (used by extension)
@@ -10,8 +9,8 @@ export async function GET(request) {
       return NextResponse.json({ error: auth.error }, { status: auth.status })
     }
 
-    const { user } = auth
-    const supabase = await createClient()
+    // `supabase` runs as the authenticated user (RLS applies)
+    const { user, supabase } = auth
 
     const { data: alerts, error } = await supabase
       .from('alerts')

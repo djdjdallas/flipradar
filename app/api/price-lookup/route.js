@@ -1,4 +1,4 @@
-import { createClient, createServiceClient } from '@/lib/supabase/server'
+import { createServiceClient } from '@/lib/supabase/server'
 import { authenticateRequest } from '@/lib/auth'
 import { NextResponse } from 'next/server'
 import { fetchEbayActiveListings, fetchEbaySoldListings, fetchEbayViaApify, generateEbaySearchUrl } from '@/lib/ebay'
@@ -6,14 +6,14 @@ import { getPostHogClient } from '@/lib/posthog-server'
 
 export async function POST(request) {
   try {
-    // Session auth
+    // Bearer JWT (extension) or session cookies (dashboard)
     const auth = await authenticateRequest(request)
     if (auth.error) {
       return NextResponse.json({ error: auth.error }, { status: auth.status })
     }
 
-    const { user, profile } = auth
-    const supabase = await createClient()
+    // `supabase` runs as the authenticated user (RLS applies)
+    const { user, profile, supabase } = auth
 
     const body = await request.json()
     const { query, category, dealId } = body
