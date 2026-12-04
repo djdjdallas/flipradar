@@ -1,0 +1,24 @@
+name: Auth compatibility
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  auth:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # package-lock.json is currently out of sync with package.json, so
+      # `npm ci` fails. Switch to `npm ci` once the lockfile is regenerated.
+      - run: npm install --no-package-lock --no-audit --no-fund
+      # Real route handlers against a local PostgreSQL with RLS
+      # (PostgreSQL server binaries are preinstalled on ubuntu runners)
+      - run: npm run test:auth
