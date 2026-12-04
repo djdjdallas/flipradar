@@ -5,34 +5,14 @@ import { createClient } from '@/lib/supabase/client'
 import { AuthForm } from '@/components/AuthForm'
 import { Loader2, CheckCircle } from 'lucide-react'
 
-// sessionStorage survives the Google OAuth round trip in the same tab, which
-// drops the ?v=2 query parameter.
-const HANDOFF_VERSION_KEY = 'fc_ext_handoff_v'
-
-/**
- * Which hand-off format the extension that opened this tab understands.
- * Extensions from 1.4.0 open /auth/extension?v=2. Older ones send nothing.
- */
-function getHandoffVersion() {
-  try {
-    const fromUrl = new URLSearchParams(window.location.search).get('v')
-    if (fromUrl) window.sessionStorage.setItem(HANDOFF_VERSION_KEY, fromUrl)
-    return window.sessionStorage.getItem(HANDOFF_VERSION_KEY) || '1'
-  } catch {
-    return '1'
-  }
-}
-
 /**
  * Send the session to the extension by navigating to the callback page.
  *
- * v2: tokens go in the URL FRAGMENT (#...). Browsers never send the fragment to
- *     the server, so the tokens stay out of server/CDN access logs and Referer
- *     headers. The extension reads them from the tab URL.
- * v1 (legacy, extensions before 1.4.0): tokens in the query string. Kept only
- *     so already-installed extensions can still sign in.
+ * The values go in the URL FRAGMENT (#...). Browsers never send the fragment to
+ * a server, so they stay out of request logs and Referer headers. The extension
+ * reads them from the tab URL and the callback page clears them on load.
  *
- * Interim measure. The planned fix is a single-use code exchanged by POST.
+ * Interim design. The planned replacement is a PKCE authorization-code flow.
  */
 function handOffToExtension(session) {
   const params = new URLSearchParams({
@@ -46,12 +26,8 @@ function handOffToExtension(session) {
   })
 
   const callbackUrl = new URL('/auth/extension/callback', window.location.origin)
-  if (getHandoffVersion() === '2') {
-    callbackUrl.hash = params.toString()
-  } else {
-    callbackUrl.search = params.toString()
-  }
-  // replace(): do not leave this page (or the token URL) reachable via Back
+  callbackUrl.hash = params.toString()
+  // replace(): do not leave this page reachable via Back
   window.location.replace(callbackUrl.toString())
 }
 
@@ -61,7 +37,6 @@ export default function ExtensionAuthPage() {
   const supabase = createClient()
 
   useEffect(() => {
-    getHandoffVersion() // remember ?v= before any redirect
     checkAuth()
   }, [])
 

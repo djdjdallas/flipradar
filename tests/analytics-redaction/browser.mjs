@@ -134,18 +134,20 @@ try {
   check('control: a $pageview with the page URL is observed on a normal page (harness can see events)', sawPageview,
     'no decodable $pageview seen; the checks below would pass without measuring anything');
 
+  // The callback page with values in the fragment (the only supported form),
+  // and with a query string (not supported, but must still be handled safely).
   for (const [label, url] of [
-    ['legacy query-string callback (published extension)', `${APP}/auth/extension/callback?${params}`],
-    ['fragment callback (updated extension)', `${APP}/auth/extension/callback#${params}`]
+    ['fragment callback', `${APP}/auth/extension/callback#${params}`],
+    ['unexpected query-string callback', `${APP}/auth/extension/callback?${params}`]
   ]) {
     const v = await visit(url);
-    check(`${label}: no token sent to analytics, Referer or other requests`, v.leaks.length === 0, [...new Set(v.leaks)].join('; '));
+    check(`${label}: nothing sent to analytics, Referer or other requests`, v.leaks.length === 0, [...new Set(v.leaks)].join('; '));
     const events = v.analytics.filter(a => a.bodies.some(b => b.includes('"event"')));
-    check(`${label}: no analytics events at all from the callback page`, events.length === 0, `${events.length} event requests`);
-    check(`${label}: tokens scrubbed from the address bar / history entry`, !hasMarker(v.finalUrl), v.finalUrl.replace(ACCESS, '<access>').replace(REFRESH, '<refresh>'));
+    check(`${label}: no analytics events from the callback page`, events.length === 0, `${events.length} event requests`);
+    check(`${label}: address bar cleared`, !hasMarker(v.finalUrl), v.finalUrl.replace(ACCESS, '<access>').replace(REFRESH, '<refresh>'));
     check(`${label}: page sets a no-referrer policy`, v.referrerMeta === 'no-referrer', String(v.referrerMeta));
     if (label.startsWith('fragment')) {
-      check(`${label}: tokens never reach the web server (not in request URL or logs)`, !v.serverSaw);
+      check(`${label}: values never reach the web server`, !v.serverSaw);
     }
   }
 
@@ -155,17 +157,36 @@ try {
   const session = { access_token: ACCESS, refresh_token: REFRESH, token_type: 'bearer', expires_in: 3600, expires_at: exp, user: { id: 'u1', email: 'person@example.test', user_metadata: {} } };
   const cookies = [{ name: 'sb-127-auth-token', value: 'base64-' + Buffer.from(JSON.stringify(session)).toString('base64url'), url: APP }];
 
-  const v2 = await visit(`${APP}/auth/extension?v=2`, { cookies, waitForPath: '/auth/extension/callback' });
-  const v2Nav = v2.navigations.find(u => u.includes('/auth/extension/callback') && hasMarker(u)) || '';
-  check('sign-in page, updated extension (?v=2): tokens handed off in the URL fragment, none in the query string',
-    hasMarker(new URL(v2Nav || APP).hash) && !hasMarker(new URL(v2Nav || APP).search), v2.navigations.map(u => u.replace(ACCESS, '<a>').replace(REFRESH, '<r>').slice(0, 90)).join(' -> '));
-  check('sign-in page, updated extension: nothing leaked and server never saw the tokens', v2.leaks.length === 0 && !v2.serverSaw, [...new Set(v2.leaks)].join('; '));
+  const handoff = await visit(`${APP}/auth/extension`, { cookies, waitForPath: '/auth/extension/callback' });
+  const nav = handoff.navigations.find(u => u.includes('/auth/extension/callback') && hasMarker(u)) || '';
+  check('sign-in page: hand-off uses the URL fragment, never the query string',
+    hasMarker(new URL(nav || APP).hash) && !hasMarker(new URL(nav || APP).search),
+    handoff.navigations.map(u => u.replace(ACCESS, '<a>').replace(REFRESH, '<r>').slice(0, 90)).join(' -> '));
+  check('sign-in page: nothing sent to analytics or Referer, and the server never saw the values',
+    handoff.leaks.length === 0 && !handoff.serverSaw, [...new Set(handoff.leaks)].join('; '));
 
-  const v1 = await visit(`${APP}/auth/extension`, { cookies, waitForPath: '/auth/extension/callback' });
-  const v1Nav = v1.navigations.find(u => u.includes('/auth/extension/callback') && hasMarker(u)) || '';
-  check('sign-in page, legacy extension (no ?v): still hands off in the query string (backward compatible)',
-    hasMarker(new URL(v1Nav || APP).search), v1.navigations.map(u => u.slice(0, 60)).join(' -> '));
-  check('sign-in page, legacy extension: nothing leaked to analytics or Referer', v1.leaks.length === 0, [...new Set(v1.leaks)].join('; '));
+  // Password sign-in on the normal web login page: what the user types must
+  // not reach analytics (autocapture, exception capture or replay).
+  {
+    const PASSWORD = 'FAKEPASSWORD_cccc3333';
+    const context = await browser.newContext({ userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' });
+    const page = await context.newPage();
+    const bodies = [];
+    await page.route('**/*', async (route) => {
+      const u = route.request().url();
+      if (u.includes('/ingest/')) { bodies.push(...bodyVariants(route.request().postDataBuffer())); return route.fulfill({ status: 200, contentType: 'application/json', body: '{}' }); }
+      if (!u.startsWith(APP)) return route.fulfill({ status: 400, contentType: 'application/json', body: '{"error":"invalid_grant","error_description":"Invalid login credentials"}' });
+      return route.continue();
+    });
+    await page.goto(`${APP}/auth/login`, { waitUntil: 'load' });
+    await page.fill('input[type="email"]', 'person@example.test');
+    await page.fill('input[type="password"]', PASSWORD);
+    await page.click('button[type="submit"]');
+    await sleep(6000);
+    await context.close();
+    check('web login: analytics events were captured during the attempt (harness can see them)', bodies.some(b => b.includes('"event"')));
+    check('web login: the typed password never appears in any analytics request', !bodies.some(b => b.includes(PASSWORD)));
+  }
 
   // A credential in the URL of an ORDINARY page (Supabase email links land on
   // normal pages with #access_token=...): analytics must not start on that load,
