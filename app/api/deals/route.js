@@ -1,4 +1,4 @@
-import { createClient, createServiceClient } from '@/lib/supabase/server'
+import { createServiceClient } from '@/lib/supabase/server'
 import { authenticateRequest } from '@/lib/auth'
 import { NextResponse } from 'next/server'
 import { getPostHogClient } from '@/lib/posthog-server'
@@ -110,14 +110,14 @@ function calculateEstimatedProfit(askingPrice, ebayLow, ebayHigh) {
 
 export async function GET(request) {
   try {
-    // Session auth
+    // Bearer JWT (extension) or session cookies (dashboard)
     const auth = await authenticateRequest(request)
     if (auth.error) {
       return NextResponse.json({ error: auth.error }, { status: auth.status })
     }
 
-    const { user } = auth
-    const supabase = await createClient()
+    // `supabase` runs as the authenticated user (RLS applies)
+    const { user, supabase } = auth
 
     const { searchParams } = new URL(request.url)
     const status = searchParams.get('status')
@@ -161,7 +161,7 @@ export async function GET(request) {
 
 export async function POST(request) {
   try {
-    // Session auth
+    // Bearer JWT (extension) or session cookies (dashboard)
     const auth = await authenticateRequest(request)
     if (auth.error) {
       return NextResponse.json({ error: auth.error }, { status: auth.status })
@@ -338,14 +338,14 @@ export async function POST(request) {
 
 export async function PATCH(request) {
   try {
-    // Session auth
+    // Bearer JWT (extension) or session cookies (dashboard)
     const auth = await authenticateRequest(request)
     if (auth.error) {
       return NextResponse.json({ error: auth.error }, { status: auth.status })
     }
 
-    const { user } = auth
-    const supabase = await createClient()
+    // `supabase` runs as the authenticated user (RLS applies)
+    const { user, supabase } = auth
     const body = await request.json()
     const { id, ...updates } = body
 
@@ -406,14 +406,14 @@ export async function PATCH(request) {
 
 export async function DELETE(request) {
   try {
-    // Session auth
+    // Bearer JWT (extension) or session cookies (dashboard)
     const auth = await authenticateRequest(request)
     if (auth.error) {
       return NextResponse.json({ error: auth.error }, { status: auth.status })
     }
 
-    const { user } = auth
-    const supabase = await createClient()
+    // `supabase` runs as the authenticated user (RLS applies)
+    const { user, supabase } = auth
 
     const { searchParams } = new URL(request.url)
     const id = searchParams.get('id')

@@ -1,14 +1,16 @@
-import { createClient } from '@/lib/supabase/server'
+import { authenticateRequest } from '@/lib/auth'
 import { NextResponse } from 'next/server'
 
-export async function GET() {
+export async function GET(request) {
   try {
-    const supabase = await createClient()
-    const { data: { user }, error: authError } = await supabase.auth.getUser()
-
-    if (authError || !user) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+    // Bearer JWT (extension) or session cookies (dashboard).
+    // `supabase` runs as the authenticated user (RLS applies).
+    const auth = await authenticateRequest(request)
+    if (auth.error) {
+      return NextResponse.json({ error: auth.error }, { status: auth.status })
     }
+
+    const { user, supabase } = auth
 
     // Get user profile
     const { data: profile, error: profileError } = await supabase
